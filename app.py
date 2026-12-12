@@ -294,8 +294,10 @@ Invoice PDF attached. Reply to reach customer: {order.get('email','')}
         )
         switch_note = (
             f'\n\nMULTI-SWITCH PANEL'
-            f'\nPlease reply to this email with your switch layout and label text. '
-            f'Include the label for each switch position in order from top-left to bottom-right. '
+            f'\nPlease reply to this email with: (1) the label text for each switch position, in order '
+            f'from top-left to bottom-right, (2) your spacing measurements (center-to-center distance '
+            f'between switches, side to side and top to bottom), and (3) any hole sizes that differ from '
+            f'the standard. Photos or a quick sketch with measurements are fine. '
             f'We will confirm the design with you before production begins.'
         ) if has_switch_panel else ''
 

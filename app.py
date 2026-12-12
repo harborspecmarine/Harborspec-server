@@ -10,6 +10,7 @@ from collections import defaultdict
 import tempfile
 import glob
 from invoice import generate_invoice
+import ny_tax
 from infosheet import generate_all_info_sheets
 import json
 import os
@@ -448,6 +449,16 @@ def process_order(order):
 
 
 # ── DIRECT ORDER ENDPOINT ─────────────────────────────────────────────────────
+def _base_price(i):
+    """The cart sends the final unit price (extras and the $5 premium color already included).
+    The invoice adds the premium-color $5 itself, so give it the base price. Otherwise the
+    invoice shows $5 more than the customer was charged."""
+    price = float(i.get('price', 0))
+    if i.get('colorExtra'):
+        price = max(price - 5, 0)
+    return price
+
+
 @app.route('/order', methods=['POST'])
 def receive_order():
     """Receive order directly from cart.html."""
@@ -468,7 +479,7 @@ def receive_order():
             for i in raw_items:
                 item = {
                     'name':         i.get('name', ''),
-                    'price':        float(i.get('price', 0)),
+                    'price':        _base_price(i),
                     'qty':          int(i.get('qty', 1)),
                     'color':        i.get('color', ''),
                     'colorExtra':   i.get('colorExtra', False),
@@ -502,17 +513,35 @@ def receive_order():
             'items':   items,
         }
 
+        # One source of truth for the amount: tax is looked up from the ZIP code here, the invoice
+        # uses the same numbers, and this is what gets charged. The cart's own total is only a preview.
+        totals = ny_tax.compute_totals(items, order['state'], order['zip'], order['county'])
+        if totals['status'] == 'unknown_ny_zip':
+            print(f"  ORDER_REJECTED zip_not_found state={order['state']} zip={order['zip']!r}")
+            return jsonify({
+                'error': 'zip_not_found',
+                'message': 'We could not match that ZIP code to a New York address. '
+                           'Please check your state and ZIP code, or email orders@harborspecmarine.com.'
+            }), 400
+        if totals['label']:
+            order['county'] = totals['label']
+        order['totals'] = {k: totals[k] for k in ('subtotal_cents', 'shipping_cents', 'tax_cents',
+                                                   'total_cents', 'rate_milli', 'status')}
+
         invoice_num = process_order(order)
 
         # Build CyberSource Secure Acceptance signed params if configured
         sa_params = None
         if SA_PROFILE_ID and SA_ACCESS_KEY and SA_SECRET_KEY:
             try:
-                amount = float(data.get('amount', 0))
-                if amount <= 0:
-                    # Recalculate from items if not provided
-                    amount = sum((i['price'] + (5 if i.get('colorExtra') else 0)) * i['qty'] for i in items)
-                sa_fields = build_sa_params(order, invoice_num, round(amount, 2))
+                amount = totals['total_cents'] / 100
+                try:
+                    client_amount = float(data.get('amount', 0))
+                except Exception:
+                    client_amount = 0.0
+                if abs(client_amount - amount) > 0.01:
+                    print(f"  TOTAL_MISMATCH invoice={invoice_num} cart_showed={client_amount:.2f} charging={amount:.2f}")
+                sa_fields = build_sa_params(order, invoice_num, f'{amount:.2f}')
                 sa_params = {
                     'endpoint': SA_ENDPOINT,
                     'fields':   sa_fields

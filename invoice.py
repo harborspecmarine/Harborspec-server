@@ -271,7 +271,7 @@ def draw_items_table(c, items, start_y):
     return y
 
 
-def draw_totals(c, subtotal, shipping, tax_rate, tax_amount, total, county, y):
+def draw_totals(c, subtotal, shipping, tax_rate, tax_amount, total, county, y, ny_unknown=False):
     """Draw the totals block at bottom right."""
     right_edge = PAGE_W - 0.5*inch
     label_x    = PAGE_W - 3.2*inch
@@ -289,9 +289,12 @@ def draw_totals(c, subtotal, shipping, tax_rate, tax_amount, total, county, y):
     total_row('Subtotal', f'${subtotal:.2f}')
     total_row('Shipping', 'FREE' if shipping == 0 else f'${shipping:.2f}')
     if tax_rate > 0:
-        county_display = county.title() if county else 'NY'
-        total_row(f'NY Sales Tax \u2014 {county_display} County', '')
+        county_display = county if county else 'NY'
+        suffix = '' if '(' in county_display else ' County'
+        total_row(f'NY Sales Tax \u2014 {county_display}{suffix}', '')
         total_row(f'  Rate: {tax_rate*100:.3f}%', f'${tax_amount:.2f}')
+    elif ny_unknown:
+        total_row('Sales Tax', 'To be confirmed')
     else:
         total_row('Sales Tax', 'N/A \u2014 Outside NY')
 
@@ -389,31 +392,19 @@ def generate_invoice(order, output_path=None):
     # ── CALCULATE TOTALS ──
     items    = order.get('items', [])
     subtotal = sum((it['price'] + (5 if it.get('colorExtra') else 0)) * it['qty'] for it in items)
-    shipping = 0 if subtotal >= 100 else 9.95
+    shipping = 0 if subtotal >= 250 else 19.95   # recomputed below by ny_tax.compute_totals
 
-    # NY tax by county
-    NY_TAX = {
-        'albany':0.08,'allegany':0.085,'bronx':0.08875,'broome':0.08,'cattaraugus':0.08,
-        'cayuga':0.08,'chautauqua':0.08,'chemung':0.08,'chenango':0.08,'clinton':0.08,
-        'columbia':0.08,'cortland':0.08,'delaware':0.08,'dutchess':0.08375,'erie':0.08,
-        'essex':0.08,'franklin':0.08,'fulton':0.085,'genesee':0.08,'greene':0.08,
-        'hamilton':0.08,'herkimer':0.085,'jefferson':0.08,'kings':0.08875,'lewis':0.08,
-        'livingston':0.08,'madison':0.08,'manhattan':0.08875,'monroe':0.08,'montgomery':0.085,
-        'nassau':0.08625,'niagara':0.08,'oneida':0.08,'onondaga':0.08,'ontario':0.08,
-        'orange':0.08375,'orleans':0.08,'oswego':0.08,'otsego':0.08,'putnam':0.08375,
-        'queens':0.08875,'rensselaer':0.08,'richmond':0.08875,'rockland':0.08375,
-        'saratoga':0.08,'schenectady':0.08,'schoharie':0.08,'schuyler':0.08,
-        'seneca':0.08,'st. lawrence':0.08,'steuben':0.08,'suffolk':0.08625,
-        'sullivan':0.08,'tioga':0.08,'tompkins':0.08,'ulster':0.08,'warren':0.08,
-        'washington':0.08,'wayne':0.08,'westchester':0.08375,'wyoming':0.08,'yates':0.08,
-        'brooklyn':0.08875,'staten island':0.08875,
-    }
-    state   = order.get('state','').strip().upper()
-    county  = order.get('county','').strip().lower()
-    county  = county.replace(' county','').replace(' (brooklyn)','').replace(' (manhattan)','').replace(' (staten island)','')
-    tax_rate = NY_TAX.get(county, 0) if state == 'NY' else 0
-    tax_amt  = subtotal * tax_rate
-    total    = subtotal + shipping + tax_amt
+    # NY sales tax by ZIP code. ny_tax.py is the single source of truth; the checkout
+    # charges the same total this invoice shows.
+    import ny_tax
+    _t = ny_tax.compute_totals(items, order.get('state', ''), order.get('zip', ''), order.get('county', ''))
+    subtotal = _t['subtotal_cents'] / 100
+    shipping = _t['shipping_cents'] / 100
+    tax_rate = _t['rate_milli'] / 100000
+    tax_amt  = _t['tax_cents'] / 100
+    total    = _t['total_cents'] / 100
+    tax_label = _t['label']
+    ny_unknown = (_t['status'] == 'unknown_ny_zip')
 
     # ── BUILD PDF ──
     c = canvas.Canvas(output_path, pagesize=letter)
@@ -458,7 +449,7 @@ def generate_invoice(order, output_path=None):
         after_table_y = PAGE_H - 0.9*inch
 
     draw_totals(c, subtotal, shipping, tax_rate, tax_amt, total,
-                order.get('county',''), after_table_y)
+                tax_label, after_table_y, ny_unknown=ny_unknown)
 
     draw_footer(c, inv_num, order.get('notes',''))
 

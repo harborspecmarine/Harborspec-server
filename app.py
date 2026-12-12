@@ -2,7 +2,7 @@
 HarborSPEC™ Order Server
 Receives orders directly from cart.html via POST.
 Also polls Gmail via IMAP every 5 minutes as fallback.
-Sends invoices via SendGrid API (HTTPS — no SMTP port issues).
+Sends invoices via Resend API (HTTPS — no SMTP port issues).
 """
 
 from flask import Flask, request, jsonify
@@ -24,6 +24,7 @@ import uuid
 from email.header import decode_header
 from datetime import datetime
 import urllib.request
+import urllib.error
 import urllib.parse
 
 app = Flask(__name__)
@@ -88,7 +89,10 @@ def payment_complete_preflight():
 ORDERS_EMAIL     = os.environ.get('ORDERS_EMAIL',     'orders@harborspecmarine.com')
 SMTP_USER        = os.environ.get('SMTP_USER',        '')
 SMTP_PASS        = os.environ.get('SMTP_PASS',        '')
-SENDGRID_API_KEY = os.environ.get('SENDGRID_API_KEY', '')
+RESEND_API_KEY   = os.environ.get('RESEND_API_KEY',   '')
+RESEND_URL       = os.environ.get('RESEND_URL',       'https://api.resend.com/emails')
+# The "from" address must be on a domain verified in Resend (harborspecmarine.com).
+FROM_EMAIL       = os.environ.get('FROM_EMAIL',       'orders@harborspecmarine.com')
 WEBHOOK_TOKEN    = os.environ.get('WEBHOOK_TOKEN',    '')
 
 # INVOICE_START lets you bump the starting number after a restart if needed.
@@ -133,71 +137,98 @@ def next_invoice_number():
     return f'HS-{today}-{seq:03d}'   # e.g. HS-260405-001
 
 
-# ── SENDGRID EMAIL ────────────────────────────────────────────────────────────
-def send_via_sendgrid(to_email, subject, body_text, pdf_path=None, invoice_num=None, extra_attachments=None):
-    """Send email via SendGrid HTTPS API. extra_attachments = list of (filename, path) tuples."""
-    if not SENDGRID_API_KEY:
-        print("  No SendGrid API key configured")
+# ── RESEND EMAIL ──────────────────────────────────────────────────────────────
+# Last-known email health, shown on /health so a quick look tells you if sending broke.
+_email_status = {'last_ok': None, 'last_failed': None}
+
+
+def send_email(to_email, subject, body_text, pdf_path=None, invoice_num=None, extra_attachments=None):
+    """Send email via the Resend HTTPS API. Returns True on success, False on failure.
+    extra_attachments = list of (filename, path) tuples.
+    Every failure is logged on one searchable line that starts with EMAIL_FAILED."""
+    import base64
+
+    def fail(reason):
+        _email_status['last_failed'] = datetime.utcnow().isoformat() + 'Z'
+        print(f"EMAIL_FAILED to={to_email} subject={subject!r} reason={reason}")
         return False
 
-    import base64
+    if not RESEND_API_KEY:
+        return fail('RESEND_API_KEY not set')
+    if not to_email:
+        return fail('no recipient')
 
     attachments = []
     if pdf_path and invoice_num:
         try:
             with open(pdf_path, 'rb') as f:
-                pdf_data = base64.b64encode(f.read()).decode()
-            attachments = [{
-                'content':     pdf_data,
-                'type':        'application/pdf',
-                'filename':    f'invoice_{invoice_num}.pdf',
-                'disposition': 'attachment'
-            }]
+                attachments.append({
+                    'filename': f'invoice_{invoice_num}.pdf',
+                    'content':  base64.b64encode(f.read()).decode(),
+                })
         except Exception as e:
             print(f"  PDF attach error: {e}")
 
     # Attach any extra PDFs (info sheets)
-    if extra_attachments:
-        for fname, fpath in extra_attachments:
-            try:
-                with open(fpath, 'rb') as f:
-                    data = base64.b64encode(f.read()).decode()
+    for fname, fpath in (extra_attachments or []):
+        try:
+            with open(fpath, 'rb') as f:
                 attachments.append({
-                    'content':     data,
-                    'type':        'application/pdf',
-                    'filename':    fname,
-                    'disposition': 'attachment'
+                    'filename': fname,
+                    'content':  base64.b64encode(f.read()).decode(),
                 })
-            except Exception as e:
-                print(f"  Extra attach error ({fname}): {e}")
+        except Exception as e:
+            print(f"  Extra attach error ({fname}): {e}")
 
     payload = {
-        'personalizations': [{'to': [{'email': to_email}]}],
-        'from':     {'email': ORDERS_EMAIL, 'name': 'HarborSPEC'},
-        'reply_to': {'email': ORDERS_EMAIL},
+        'from':     f'HarborSPEC <{FROM_EMAIL}>',
+        'to':       [to_email],
+        'reply_to': ORDERS_EMAIL,
         'subject':  subject,
-        'content':  [{'type': 'text/plain', 'value': body_text}],
+        'text':     body_text,
     }
     if attachments:
         payload['attachments'] = attachments
-
     data = json.dumps(payload).encode('utf-8')
-    req  = urllib.request.Request(
-        'https://api.sendgrid.com/v3/mail/send',
-        data=data,
-        headers={
-            'Authorization': f'Bearer {SENDGRID_API_KEY}',
-            'Content-Type':  'application/json',
-        },
-        method='POST'
-    )
-    try:
-        with urllib.request.urlopen(req) as resp:
-            print(f"  SendGrid sent to {to_email}: {resp.status}")
-            return True
-    except Exception as e:
-        print(f"  SendGrid error: {e}")
-        return False
+
+    # One idempotency key per email: if a retry follows a timeout, Resend will
+    # not send a duplicate.
+    idem_key = str(uuid.uuid4())
+    started  = time.time()
+    last_err = ''
+    for attempt in range(1, 4):
+        req = urllib.request.Request(
+            RESEND_URL,
+            data=data,
+            headers={
+                'Authorization':   f'Bearer {RESEND_API_KEY}',
+                'Content-Type':    'application/json',
+                # Resend sits behind Cloudflare, which rejects Python's default urllib User-Agent.
+                'User-Agent':      'HarborSPEC-OrderServer/1.0',
+                'Idempotency-Key': idem_key,
+            },
+            method='POST'
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                result = resp.read().decode('utf-8', errors='ignore')
+                print(f"  Resend sent to {to_email}: {resp.status} {result}")
+                _email_status['last_ok'] = datetime.utcnow().isoformat() + 'Z'
+                return True
+        except urllib.error.HTTPError as e:
+            detail    = e.read().decode('utf-8', errors='ignore')[:300]
+            last_err  = f'HTTP {e.code} {detail}'
+            retryable = e.code == 429 or e.code >= 500
+        except Exception as e:
+            last_err  = str(e)
+            retryable = True
+        print(f"  Resend error (attempt {attempt}) to {to_email}: {last_err}")
+        # Keep total time per email short so a gunicorn worker is never held past its timeout.
+        if not retryable or attempt == 3 or time.time() - started > 15:
+            break
+        time.sleep(attempt)
+
+    return fail(last_err)
 
 
 # ── ITEM DETAIL LINE ──────────────────────────────────────────────────────────
@@ -243,7 +274,7 @@ Notes: {order.get('notes','None')}
 
 Invoice PDF attached. Reply to reach customer: {order.get('email','')}
 """
-    send_via_sendgrid(
+    owner_ok = send_email(
         ORDERS_EMAIL,
         f"New Order \u2014 Invoice {invoice_num} \u2014 {order.get('name','')}",
         owner_body, pdf_path, invoice_num
@@ -251,6 +282,8 @@ Invoice PDF attached. Reply to reach customer: {order.get('email','')}
 
     # Email to customer — invoice + all info sheets attached
     customer_email = order.get('email', '').strip()
+    cust_ok = True
+    extra   = []
     if customer_email:
         first_name = order.get('name','').split()[0] if order.get('name') else 'Captain'
         n_sheets   = len(info_sheets) if info_sheets else 0
@@ -307,12 +340,28 @@ harborspecmarine.com
                 safe = sheet_name.replace(' ', '_').replace('/', '-')[:40]
                 extra.append((f'InfoSheet_{safe}.pdf', sheet_path))
 
-        send_via_sendgrid(
+        cust_ok = send_email(
             customer_email,
-            f"Your HarborSPEC Order \u2014 Invoice {invoice_num}",
+            f"Your HarborSPEC Order — Invoice {invoice_num}",
             customer_body, pdf_path, invoice_num,
             extra_attachments=extra if extra else None
         )
+
+    # Safety net: the customer's copy failed but we can still reach the owner.
+    if customer_email and not cust_ok and owner_ok:
+        send_email(
+            ORDERS_EMAIL,
+            f"ACTION NEEDED — customer email failed — Invoice {invoice_num}",
+            f"The invoice email to {customer_email} could NOT be sent for invoice {invoice_num}.\n\n"
+            f"Customer: {order.get('name','')}\n"
+            f"Vessel:   {order.get('vessel','N/A')}\n\n"
+            f"The invoice and vessel info sheet(s) are attached. Please send them to the "
+            f"customer manually (check the address for typos), then ask them to complete the info sheet(s).",
+            pdf_path, invoice_num,
+            extra_attachments=extra if extra else None
+        )
+
+    return owner_ok, cust_ok
 
 
 def sign_sa_request(fields):
@@ -375,6 +424,9 @@ def process_order(order):
     """Generate invoice, info sheets, and send emails for an order dict."""
     invoice_num          = next_invoice_number()
     order['invoice_num'] = invoice_num
+    # Full order record in the logs, so an order can always be recovered even if invoice
+    # generation or email sending fails below. Search the logs for ORDER_RECORD.
+    print('ORDER_RECORD ' + json.dumps(order, ensure_ascii=False))
     pdf_path             = f'/tmp/invoice_{invoice_num}.pdf'
 
     generate_invoice(order, output_path=pdf_path)
@@ -386,8 +438,8 @@ def process_order(order):
         print(f"  Info sheet generation error: {e}")
         info_sheets = []
 
-    send_invoice_email(order, pdf_path, invoice_num, info_sheets=info_sheets)
-    print(f"  Processed: {invoice_num} \u2014 {order.get('name','?')} \u2014 {len(info_sheets)} info sheet(s)")
+    owner_ok, cust_ok = send_invoice_email(order, pdf_path, invoice_num, info_sheets=info_sheets)
+    print(f"  Processed: {invoice_num} \u2014 {order.get('name','?')} \u2014 {len(info_sheets)} info sheet(s) \u2014 emails: owner={'ok' if owner_ok else 'FAILED'} customer={'ok' if cust_ok else 'FAILED'}")
     # Clean up temp files after sending
     cleanup_tmp_pdfs(invoice_num)
     return invoice_num
@@ -516,7 +568,7 @@ Reason:    {reason_code}
 
 Order is confirmed. Begin production.
 """
-            send_via_sendgrid(
+            send_email(
                 ORDERS_EMAIL,
                 f'Payment Confirmed \u2014 {invoice_num} \u2014 ${amount}',
                 body
@@ -534,7 +586,7 @@ Thank you for your business.
 HarborSPEC\u2122
 harborspecmarine.com
 """
-                send_via_sendgrid(
+                send_email(
                     customer_email,
                     f'Payment Received \u2014 HarborSPEC Order {invoice_num}',
                     customer_body
@@ -552,7 +604,7 @@ Reason:   {reason_code}
 
 Follow up with customer if needed.
 """
-            send_via_sendgrid(
+            send_email(
                 ORDERS_EMAIL,
                 f'Payment {decision} \u2014 {invoice_num}',
                 body
@@ -697,7 +749,9 @@ def health():
     return jsonify({
         'status':   'ok',
         'service':  'HarborSPEC Order Server',
-        'sendgrid': bool(SENDGRID_API_KEY),
+        'resend':   bool(RESEND_API_KEY),
+        'last_email_ok':     _email_status['last_ok'],
+        'last_email_failed': _email_status['last_failed'],
         'smtp':     bool(SMTP_USER and SMTP_PASS),
         'payments': bool(SA_PROFILE_ID and SA_ACCESS_KEY and SA_SECRET_KEY),
         'test_mode': SA_TEST_MODE,
@@ -710,6 +764,8 @@ def check_now():
     check_gmail()
     return jsonify({'status': 'checked'})
 
+
+print(f"Startup: resend={'set' if RESEND_API_KEY else 'MISSING'} from={FROM_EMAIL} owner_inbox={ORDERS_EMAIL}")
 
 _thread = threading.Thread(target=polling_loop, daemon=True)
 _thread.start()
